@@ -1,176 +1,241 @@
-import cv2
 import os
+import cv2
+import glob
 
-# Create dataset directories if they don't exist
-os.makedirs("dataset/images", exist_ok=True)
-os.makedirs("dataset/labels", exist_ok=True)
+# =====================================================================
+# CONFIGURATION & DIRECTORIES
+# =====================================================================
+OUTPUT_IMAGE_DIR = "dataset_v2/images"
+OUTPUT_LABEL_DIR = "dataset_v2/labels"
 
+os.makedirs(OUTPUT_IMAGE_DIR, exist_ok=True)
+os.makedirs(OUTPUT_LABEL_DIR, exist_ok=True)
+
+# 3 Hardware-Only Classes
+CLASSES = {
+    0: {"name": "display", "color": (255, 180, 0), "key": "a"},  # Cyan / Blue
+    1: {"name": "segment", "color": (0, 255, 0),   "key": "s"},  # Green
+    2: {"name": "dot",     "color": (0, 255, 255), "key": "d"},  # Yellow
+}
+
+# =====================================================================
+# GLOBAL STATE VARIABLES
+# =====================================================================
 drawing = False
 ix, iy = -1, -1
 temp_box = None
-boxes = []  # Stores [(class_id, x1, y1, x2, y2)]
+current_boxes = []
+is_frozen = False
 frozen_frame = None
-is_labeling = False
 
 def mouse_callback(event, x, y, flags, param):
-    global ix, iy, drawing, temp_box, is_labeling, frozen_frame, current_frame
+    global ix, iy, drawing, temp_box, is_frozen
 
-    # Start dragging
+    if not is_frozen:
+        return # Only allow drawing when the frame is frozen
+
     if event == cv2.EVENT_LBUTTONDOWN:
-        if not is_labeling:
-            frozen_frame = current_frame.copy()
-            is_labeling = True
         drawing = True
         ix, iy = x, y
+        temp_box = None
 
-    # Dragging mouse
     elif event == cv2.EVENT_MOUSEMOVE:
         if drawing:
             temp_box = (min(ix, x), min(iy, y), max(ix, x), max(iy, y))
 
-    # Release mouse
     elif event == cv2.EVENT_LBUTTONUP:
         drawing = False
         x_min, x_max = min(ix, x), max(ix, x)
         y_min, y_max = min(iy, y), max(iy, y)
 
-        if (x_max - x_min) > 5 and (y_max - y_min) > 5:
+        # Minimum size requirement to prevent accidental clicks
+        if (x_max - x_min) > 4 and (y_max - y_min) > 4:
             temp_box = (x_min, y_min, x_max, y_max)
-
-
-cap = cv2.VideoCapture(1)
-cv2.namedWindow("Labeling Studio")
-cv2.setMouseCallback("Labeling Studio", mouse_callback)
-
-img_count = len(os.listdir("dataset/images"))
-
-# Map numeric IDs to visual text labels for overlay display
-CLASS_NAMES = {
-    0: '0', 1: '1', 2: '2', 3: '3', 4: '4',
-    5: '5', 6: '6', 7: '7', 8: '8', 9: '9',
-    10: '.', 11: 'A', 12: 'V', 13: 'U', 14: '-'
-}
-
-print("\n=== CONTROLS ===")
-print("0-9 : Digits (0-9)")
-print(" '.' : Decimal Point (.)")
-print(" 'a' : Class 11 -> A")
-print(" 'v' : Class 12 -> V")
-print(" 'u' : Class 13 -> U")
-print(" '-' : Class 14 -> -")
-print(" 's' : Save image + labels and resume live feed")
-print(" 'c' : Clear drawn boxes for current frame")
-print(" 'q' : Quit\n")
-
-while True:
-    ret, frame = cap.read()
-    if not ret:
-        break
-
-    current_frame = frame.copy()
-
-    # Freeze display while drawing/labeling, otherwise keep live
-    display = frozen_frame.copy() if (is_labeling and frozen_frame is not None) else current_frame.copy()
-
-    # Draw existing saved boxes for this frame
-    for cid, x1, y1, x2, y2 in boxes:
-        cv2.rectangle(display, (x1, y1), (x2, y2), (0, 255, 0), 2)
-        label_text = CLASS_NAMES.get(cid, str(cid))
-        cv2.putText(display, label_text, (x1, y1 - 5),
-                    cv2.FONT_HERSHEY_SIMPLEX, 0.7, (0, 255, 0), 2)
-
-    # Draw currently active box
-    if temp_box is not None:
-        x1, y1, x2, y2 = temp_box
-        cv2.rectangle(display, (x1, y1), (x2, y2), (0, 0, 255), 2)
-        cv2.putText(display, "Press 0-9, '.', 'a', 'v', 'u', or '-'", (x1, y1 - 5),
-                    cv2.FONT_HERSHEY_SIMPLEX, 0.45, (0, 0, 255), 1)
-
-    # Status Overlay
-    status_msg = "LOCKED (Labeling)" if is_labeling else "LIVE - Click & Drag to Label"
-    status_color = (0, 0, 255) if is_labeling else (0, 255, 0)
-    cv2.putText(display, status_msg, (10, 30),
-                cv2.FONT_HERSHEY_SIMPLEX, 0.6, status_color, 2)
-
-    cv2.imshow("Labeling Studio", display)
-    key = cv2.waitKey(20) & 0xFF
-
-    # 1. KEYPRESS ASSIGNMENTS
-    if temp_box is not None:
-        # Digits 0-9
-        if ord('0') <= key <= ord('9'):
-            cid = key - ord('0')
-            boxes.append((cid, temp_box[0], temp_box[1], temp_box[2], temp_box[3]))
+        else:
             temp_box = None
-            print(f"Assigned Digit Class: {cid}")
 
-        # Decimal Point '.'
-        elif key == ord('.'):
-            boxes.append((10, temp_box[0], temp_box[1], temp_box[2], temp_box[3]))
-            temp_box = None
-            print("Assigned Decimal Point (.) -> Class 10")
+# =====================================================================
+# HELPER FUNCTIONS
+# =====================================================================
+def get_next_filename():
+    """Finds the highest numbered frame in dataset_v2 and returns the next available name."""
+    existing_files = glob.glob(os.path.join(OUTPUT_IMAGE_DIR, "live_cap_*.jpg"))
+    if not existing_files:
+        return "live_cap_0000"
+    
+    nums = []
+    for f in existing_files:
+        try:
+            # Extract number from "live_cap_0042.jpg"
+            basename = os.path.basename(f)
+            num_str = basename.replace("live_cap_", "").replace(".jpg", "")
+            nums.append(int(num_str))
+        except ValueError:
+            pass
+            
+    next_num = max(nums) + 1 if nums else 0
+    return f"live_cap_{next_num:04d}"
 
-        # Class 'A'
-        elif key == ord('a') or key == ord('A'):
-            boxes.append((11, temp_box[0], temp_box[1], temp_box[2], temp_box[3]))
-            temp_box = None
-            print("Assigned Class: A (11)")
+def save_annotation(img, boxes, base_name):
+    """Saves the image and YOLO formatted label file."""
+    h, w, _ = img.shape
+    img_path = os.path.join(OUTPUT_IMAGE_DIR, f"{base_name}.jpg")
+    txt_path = os.path.join(OUTPUT_LABEL_DIR, f"{base_name}.txt")
 
-        # Class 'V'
-        elif key == ord('v') or key == ord('V'):
-            boxes.append((12, temp_box[0], temp_box[1], temp_box[2], temp_box[3]))
-            temp_box = None
-            print("Assigned Class: V (12)")
+    # Save Image
+    cv2.imwrite(img_path, img)
 
-        # Class 'U'
-        elif key == ord('u') or key == ord('U'):
-            boxes.append((13, temp_box[0], temp_box[1], temp_box[2], temp_box[3]))
-            temp_box = None
-            print("Assigned Class: U (13)")
+    # Save YOLO coords
+    with open(txt_path, "w") as f:
+        for cid, x1, y1, x2, y2 in boxes:
+            cx = ((x1 + x2) / 2.0) / w
+            cy = ((y1 + y2) / 2.0) / h
+            bw = (x2 - x1) / w
+            bh = (y2 - y1) / h
+            f.write(f"{cid} {cx:.6f} {cy:.6f} {bw:.6f} {bh:.6f}\n")
+            
+    print(f"[SAVED] {base_name}.jpg with {len(boxes)} boxes.")
 
-        # Class '-'
-        elif key == ord('-'):
-            boxes.append((14, temp_box[0], temp_box[1], temp_box[2], temp_box[3]))
-            temp_box = None
-            print("Assigned Class: - (14)")
+# =====================================================================
+# MAIN LOOP
+# =====================================================================
+def main():
+    global temp_box, current_boxes, is_frozen, frozen_frame
 
-    # 2. SAVE & RESUME ('s')
-    if key == ord('s'):
-        if not is_labeling or len(boxes) == 0:
-            print("Nothing to save! Draw and label at least one box first.")
-            continue
+    # 1. Start Camera using EXACT settings from camera_loop.py
+    print("Initializing Camera...")
+    cap = cv2.VideoCapture("/dev/video2", cv2.CAP_V4L2)
+    cap.set(cv2.CAP_PROP_FOURCC, cv2.VideoWriter_fourcc(*'MJPG'))
+    cap.set(cv2.CAP_PROP_FRAME_WIDTH, 640)
+    cap.set(cv2.CAP_PROP_FRAME_HEIGHT, 480)
+    cap.set(cv2.CAP_PROP_FPS, 15)
+    
+    # Uncomment the line below if you used this in your Pi to fix the glare!
+    # cap.set(cv2.CAP_PROP_EXPOSURE, -5)
 
-        h, w, _ = frozen_frame.shape
-        img_name = f"frame_{img_count:04d}"
+    if not cap.isOpened():
+        print("[ERROR] Could not open /dev/video2. Check connection or change index.")
+        return
 
-        cv2.imwrite(f"dataset/images/{img_name}.jpg", frozen_frame)
+    # 2. Setup Large Display Window
+    cv2.namedWindow("Live Annotator", cv2.WINDOW_NORMAL)
+    cv2.resizeWindow("Live Annotator", 1280, 960)
+    cv2.setMouseCallback("Live Annotator", mouse_callback)
 
-        with open(f"dataset/labels/{img_name}.txt", "w") as f:
-            for cid, x1, y1, x2, y2 in boxes:
-                x_center = ((x1 + x2) / 2.0) / w
-                y_center = ((y1 + y2) / 2.0) / h
-                box_w = (x2 - x1) / w
-                box_h = (y2 - y1) / h
-                f.write(f"{cid} {x_center:.6f} {y_center:.6f} {box_w:.6f} {box_h:.6f}\n")
+    print("\n=======================================================")
+    print("            LIVE CAMERA ANNOTATOR                      ")
+    print("=======================================================")
+    print(" [LIVE MODE]                                           ")
+    print("      [SPACE] : Freeze camera and start labeling       ")
+    print("          'q' : Quit                                   ")
+    print("-------------------------------------------------------")
+    print(" [FROZEN/LABELING MODE]                                ")
+    print(" [Mouse Drag] : Draw Bounding Box                      ")
+    print("          'a' : Assign as 'display' (Whole Housing)    ")
+    print("          's' : Assign as 'segment' (Single Digit Slot)")
+    print("          'd' : Assign as 'dot'     (Decimal Dot)      ")
+    print("      [ENTER] : Save to dataset_v2 & return to live    ")
+    print("          'c' : Clear boxes                            ")
+    print("        [ESC] : Cancel (Don't save) & return to live   ")
+    print("=======================================================\n")
 
-        print(f"--> Saved: dataset/images/{img_name}.jpg & labels/{img_name}.txt")
-        img_count += 1
-        boxes = []
-        temp_box = None
-        is_labeling = False
-        frozen_frame = None
+    while True:
+        if not is_frozen:
+            # --- LIVE FEED MODE ---
+            ret, frame = cap.read()
+            if not ret:
+                print("Camera failed to grab frame.")
+                break
+                
+            display = frame.copy()
+            cv2.putText(display, "LIVE FEED - Press SPACE to Capture & Label", (10, 30), 
+                        cv2.FONT_HERSHEY_SIMPLEX, 0.7, (0, 255, 0), 2)
+            cv2.putText(display, "Press 'q' to quit", (10, 60), 
+                        cv2.FONT_HERSHEY_SIMPLEX, 0.5, (0, 255, 0), 1)
 
-    # 3. CLEAR ('c')
-    elif key == ord('c'):
-        boxes = []
-        temp_box = None
-        is_labeling = False
-        frozen_frame = None
-        print("Cleared frame state.")
+            cv2.imshow("Live Annotator", display)
+            
+            key = cv2.waitKey(1) & 0xFF
+            if key == 32:  # SPACE
+                is_frozen = True
+                frozen_frame = frame.copy()
+                current_boxes = []
+                temp_box = None
+                print("\n[FROZEN] Frame captured. Draw your boxes.")
+            elif key == ord('q'):
+                break
 
-    # 4. QUIT ('q')
-    elif key == ord('q'):
-        break
+        else:
+            # --- FROZEN LABELING MODE ---
+            display = frozen_frame.copy()
+            h, w, _ = display.shape
 
-cap.release()
-cv2.destroyAllWindows()
+            # Draw saved boxes
+            for cid, x1, y1, x2, y2 in current_boxes:
+                cls_info = CLASSES.get(cid, {"name": f"class_{cid}", "color": (0, 255, 0)})
+                color = cls_info["color"]
+                name = cls_info["name"]
+
+                cv2.rectangle(display, (x1, y1), (x2, y2), color, 2)
+                cv2.rectangle(display, (x1, max(0, y1 - 18)), (x1 + (len(name) * 10) + 10, y1), color, -1)
+                cv2.putText(display, name, (x1 + 4, max(12, y1 - 4)),
+                            cv2.FONT_HERSHEY_SIMPLEX, 0.45, (0, 0, 0), 1)
+
+            # Draw active drag box
+            if temp_box is not None:
+                x1, y1, x2, y2 = temp_box
+                cv2.rectangle(display, (x1, y1), (x2, y2), (0, 0, 255), 2)
+                cv2.putText(display, "Press 'a' (display), 's' (segment), 'd' (dot)", (x1, max(15, y1 - 6)),
+                            cv2.FONT_HERSHEY_SIMPLEX, 0.45, (0, 0, 255), 1)
+
+            # HUD
+            cv2.putText(display, f"FROZEN - Boxes: {len(current_boxes)}", (10, 30), 
+                        cv2.FONT_HERSHEY_SIMPLEX, 0.7, (0, 0, 255), 2)
+            cv2.putText(display, "[ENTER]: Save | [ESC]: Cancel | [c]: Clear | [u]: Undo", (10, h - 15), 
+                        cv2.FONT_HERSHEY_SIMPLEX, 0.5, (255, 255, 255), 1)
+
+            cv2.imshow("Live Annotator", display)
+            
+            key = cv2.waitKey(20) & 0xFF
+
+            # Class Assignments
+            if temp_box is not None:
+                if key in (ord('a'), ord('A')):
+                    current_boxes.append((0, temp_box[0], temp_box[1], temp_box[2], temp_box[3]))
+                    temp_box = None
+                elif key in (ord('s'), ord('S')):
+                    current_boxes.append((1, temp_box[0], temp_box[1], temp_box[2], temp_box[3]))
+                    temp_box = None
+                elif key in (ord('d'), ord('D')):
+                    current_boxes.append((2, temp_box[0], temp_box[1], temp_box[2], temp_box[3]))
+                    temp_box = None
+
+            # Editing Tools
+            if key in (13, 10):  # ENTER key -> Save and unfreeze
+                if len(current_boxes) > 0:
+                    base_name = get_next_filename()
+                    save_annotation(frozen_frame, current_boxes, base_name)
+                else:
+                    print("[INFO] No boxes drawn. Discarding image.")
+                is_frozen = False
+                
+            elif key == 27:  # ESC key -> Cancel and unfreeze
+                print("[CANCELLED] Returning to live feed.")
+                is_frozen = False
+                
+            elif key in (ord('u'), ord('z')): # Undo
+                if temp_box is not None:
+                    temp_box = None
+                elif current_boxes:
+                    current_boxes.pop()
+                    
+            elif key == ord('c'): # Clear
+                current_boxes = []
+                temp_box = None
+
+    cap.release()
+    cv2.destroyAllWindows()
+    print("Camera closed.")
+
+if __name__ == "__main__":
+    main()

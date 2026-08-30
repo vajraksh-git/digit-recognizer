@@ -9,4 +9,8 @@ dependencies = [
     "numpy>=2.4.6",
     "opencv-python>=5.0.0.93",
     "tflite-runtime>=2.14.0",
+    "gpiozero",
+    "rpi-lgpio",
+    "minimalmodbus>=2.1.1",
+    "pyserial>=3.5",
 ]
