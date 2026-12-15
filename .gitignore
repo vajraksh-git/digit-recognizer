@@ -2,3 +2,7 @@
 __pycache__/
 .python-version
 *.pyc
+raspi-config
+raspi-config.txt
+.env
+.pytest_cache/

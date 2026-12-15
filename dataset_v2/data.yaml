@@ -1,8 +1,0 @@
-path: /content/dataset_v2
-train: images/train
-val: images/val
-
-names:
-  0: 'display'
-  1: 'segment'
-  2: 'dot'

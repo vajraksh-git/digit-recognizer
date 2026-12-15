@@ -1,170 +1,123 @@
-# Automated 7-Segment Meter QA Jig (v2)
+# Digit Recognizer & Panel Inspection
 
-Automated QA system for industrial energy meters (Elmeasure LG 6435). Visually
-verifies 7-segment display readings against RS485 Modbus RTU ground truth and
-validates UI button responsiveness via closed-loop servo actuation.
-
-All software in this project must be capable of being locally hosted and
-tested by cloning the repository.
+Monorepo for two vision/Modbus applications sharing one root `uv` environment:
+- **`meter_testing/`** — 7-segment display reading (`yolo_v2.tflite`) and RS485 MFM vs. display voltage/current verification.
+- **`panel_inspection/`** — PLC-triggered YOLO26n (`inspection_v2_fp32.onnx`) + RapidOCR assembly inspection.
 
 ---
 
-## Hardware Connections
+## Project Structure
 
-### 1. Raspberry Pi Pinout
-- **Servo Signal (PWM):** GPIO 18 (Physical Pin 12)
-- **Servo Ground:** GND (Physical Pin 6)
-
-### 2. USB Interfaces
-- **Camera:** USB Camera (`/dev/video0` or `/dev/video2`)
-- **RS485 Converter (CH340):** USB Port (`/dev/ttyUSB0`)
-  - **A (D+)** → Meter RS485 Terminal A
-  - **B (D-)** → Meter RS485 Terminal B
-
----
-
-## Remote Access & Sync
-
-### 1. Access
-
-```bash
-# Find IP on local network
-ip neighbor
-
-# SSH access (Password: 123)
-ssh yolo@10.42.0.193
-
-# VNC GUI access: Connect to 10.42.0.193 via VNC Viewer
-```
-
-### 2. Sync Files from Host Laptop
-
-```bash
-# Sync v2 directory to the Raspberry Pi
-rsync -avz --exclude='.venv' --exclude='.git' --exclude='__pycache__' \
-  ~/python_projects/digit-recognizer/v2 yolo@10.42.0.193:~/digit-recognizer/v2
-
-# Copy standalone scripts if updated
-scp ~/python_projects/digit-recognizer/yolo.py yolo@10.42.0.193:~/digit-recognizer/yolo.py
+```text
+digit-recognizer/
+├── pyproject.toml
+├── uv.lock
+├── README.md
+├── Modbus Register.pdf
+├── raspi-config.txt
+├── shared/
+│   ├── __init__.py
+│   └── rs485.py                    # Shared serialized Modbus RTU client (MFM + PLC)
+├── dataset/
+│   ├── digit_recognition/          # data.yaml, images/, labels/, meter_testing_dataset.zip
+│   └── panel_inspection/           # data.yaml, train/, valid/, test/, panel_inspection_dataset.zip
+├── meter_testing/
+│   ├── models/
+│   │   └── yolo_v2.tflite
+│   ├── voltage_testing.py          # Main voltage/current QA + PLC reporting loop
+│   ├── camera_loop.py              # 7-segment camera & threshold debug viewer
+│   ├── bounding_box.py             # TFLite display/segment ROI calibration
+│   ├── recognizer.py               # 7-segment thresholding & character decoding
+│   └── yolo_v2.py                  # Standalone TFLite YOLO debug viewer
+└── panel_inspection/
+    ├── models/
+    │   ├── inspection_fp16.onnx
+    │   └── inspection_v2_fp32.onnx
+    ├── main.py                     # Main PLC-triggered panel inspection loop
+    ├── live_detection.py           # Continuous live ONNX detection viewer
+    ├── capture.py                  # 1920x1080 dataset image collector
+    ├── camera.py                   # DirectShow (Windows) / V4L2 (Linux) webcam wrapper
+    ├── inference.py                # ONNX Runtime CPU YOLO26 decoder
+    ├── ocr.py                      # RapidOCR crop deskewing & HP/MCB parser
+    ├── meter_inspection.py         # Panel isolation, 4-test checks & result builder
+    └── test_inspection.py          # Unit & integration tests
 ```
 
 ---
 
-## File Overview (`v2/`)
+## Environment Setup (`uv`)
 
-| File | Purpose |
-|---|---|
-| `main.py` | Core QA state machine orchestrating vision, Modbus, and servo testing. |
-| `camera_loop.py` | Frame capture, display auto-recalibration, and visual debugging feed. |
-| `hardware_control.py` | Sysfs hardware PWM driver (`SafeServo`) controlling GPIO 18. |
-| `bounding_box.py` | Computes display and individual segment/dot bounding boxes with YOLO. |
-| `recognizer.py` | Segment thresholding, bitmask character matching, and decimal detection. |
-| `rs485.py` | Modbus RTU interface for reading live voltage and current registers. |
-| `yolo_v2.py` | Standalone inference runner for the YOLO model. |
-| `models/yolo_v2.tflite` | Neural network model used to locate the meter display. |
-| `pyproject.toml` | Project + dependency configuration for `uv`. |
-| `requirements.txt` | Mandatory pinned dependency list for standard `venv`/`pip` setups. |
-| `README.md` | This file. |
-
----
-
-## Setup & Execution
-
-### 1. Environment Setup
-
-Navigate to the project directory on the Pi:
+Run from the repository root (`E:\Projects\digit-recognizer` on Windows or `~/digit-recognizer` on Raspberry Pi):
 
 ```bash
-cd ~/digit-recognizer/v2
-
-# Sync dependencies using uv
+# Create .venv and install dependencies from uv.lock
+uv venv
 uv sync
 ```
 
-**What `uv sync` actually does, and why `pyproject.toml` matters:**
+Activate `.venv` (optional when using `uv run`):
 
-`pyproject.toml` is the single source of truth for this project's dependencies
-and metadata (Python version, package list, tool config) — it's the modern
-standard replacement for a loose `requirements.txt` alone. `uv sync` reads
-`pyproject.toml` (and the accompanying `uv.lock` lockfile, if present) and:
-
-- Creates a `.venv` in the project directory if one doesn't exist.
-- Installs exactly the dependency versions pinned in `uv.lock`, so the Pi and
-  your laptop get byte-identical dependency resolution — not just "whatever
-  the latest compatible version happens to be today."
-- Is idempotent — safe to re-run any time after pulling new code; it will
-  only install/update what's actually changed.
-
-This is why you should run `uv sync` after every `rsync`/`git pull` that
-touches `pyproject.toml` or `uv.lock` — new dependencies won't be available
-until you do.
-
-`requirements.txt` is kept **in addition to** `pyproject.toml` as a mandatory
-fallback for anyone (or any CI system) that expects a plain
-`pip install -r requirements.txt` workflow without `uv` installed. Keep both
-in sync manually, or regenerate `requirements.txt` from `uv.lock` with:
-
-```bash
-uv export --format requirements-txt > requirements.txt
-```
-
-### 2. Runnable Scripts
-
-**`main.py` — Main automated test suite:**
-
-```bash
-uv run main.py
-```
-
-Runs the full QA cycle: captures display readings, cross-checks them against
-live Modbus RS485 values, commands the servo to press the button, and
-verifies the UI display response.
-
-**`camera_loop.py` — Vision & OCR debugger:**
-
-```bash
-uv run camera_loop.py
-```
-
-Launches a standalone GUI test window displaying real-time bounding boxes,
-thresholded 7-segment masks, and parsed readouts with FPS metrics.
-(Press `q` to quit.)
-
-**`hardware_control.py` — Servo manual test & calibration:**
-
-```bash
-uv run hardware_control.py
-```
-
-Interactive CLI to test physical servo travel, resting positions, and button
-press angles without running the vision pipeline.
-
-**`yolo_v2.py` — Standalone YOLO inference viewer:**
-
-```bash
-uv run yolo_v2.py
-```
-
-Runs raw 3-class (display / segment / dot) detection with live debug overlay,
-independent of the recognition/calibration pipeline — useful for checking
-detection quality or tuning confidence thresholds in isolation.
+- **Windows (PowerShell):** `.venv\Scripts\Activate.ps1`
+- **Linux / Raspberry Pi:** `source .venv/bin/activate`
 
 ---
 
-## Quick Troubleshooting Reference
+## Run Commands (from repository root)
 
-- **`vcgencmd get_throttled` returns non-zero** → the Pi has browned out at
-  some point (often mid-camera-capture). Put the webcam behind a **powered
-  USB hub** rather than directly into the Pi's USB port; this is the durable
-  fix, not a cable swap alone.
-- **`ioctl(VIDIOC_QBUF): Bad file descriptor` / camera drops** → almost
-  always the same power issue above, or the camera re-enumerated to a
-  different `/dev/videoN` after a brief disconnect — check `ls /dev/video*`
-  and `lsusb`.
-- **`cv2.imshow()` tanking FPS over VNC** → expected. A live photographic
-  frame is expensive to compress/stream over VNC compared to text; keep
-  debug windows off (`show_debug=False`) for real throughput numbers, and
-  only enable them for active troubleshooting.
-- **Servo jitters or doesn't move but power reads 5V** → measure voltage
-  *under load*, not at idle — MG996R stall current can spike well past what
-  a marginal buck converter/cable can sustain briefly.
+### Main Loops
+- **Meter testing loop (voltage & current):**
+  ```bash
+  uv run meter_testing/voltage_testing.py
+  ```
+- **Panel inspection loop (PLC Modbus toggle trigger):**
+  ```bash
+  uv run panel_inspection/main.py
+  # Optional overrides:
+  uv run panel_inspection/main.py --source /dev/video2 --modbus-port /dev/ttyACM0
+  uv run panel_inspection/main.py --image dataset/panel_inspection/test/images/<file>.jpg
+  ```
+
+### Standalone Debugging & Tools
+- **7-segment camera & mask debugger:** `uv run meter_testing/camera_loop.py`
+- **Standalone TFLite YOLO viewer:** `uv run meter_testing/yolo_v2.py`
+- **Continuous ONNX live detection:** `uv run panel_inspection/live_detection.py`
+- **Dataset image collector:** `uv run panel_inspection/capture.py`
+- **Modbus bus monitor:** `uv run shared/rs485.py`
+- **Automated tests:** `uv run python -m unittest panel_inspection/test_inspection.py -v`
+
+---
+
+## Configuration Locations
+
+- **`meter_testing/voltage_testing.py`**: `VIDEO_SOURCE`, `MODBUS_PORT`, `MODEL_PATH`, `PLC_SLAVE_ID`, `PLC_REG_*`, `PLC_START_REG`, `TOLERANCE_V`, `TOLERANCE_I`, `FLAG_PASS`, `FLAG_FAIL`.
+- **`meter_testing/camera_loop.py` / `yolo_v2.py`**: `video_source` / `MODEL_PATH` (`meter_testing/models/yolo_v2.tflite`).
+- **`panel_inspection/main.py`**: `VIDEO_SOURCE`, `WINDOWS_VIDEO_SOURCE`, `MODBUS_PORT`, `WINDOWS_MODBUS_PORT`, `MODEL_PATH`, `CAMERA_WIDTH`, `CAMERA_HEIGHT`, `CAMERA_FPS`, `NUM_THREADS`, `PLC_SLAVE_ID`, `PLC_TRIGGER_REG`, `PLC_REG_*`, `FLAG_*`, `STATUS_*`, `CONFIDENCE_THRESHOLD`, `SCREW_HOLE_*`, `HP_TO_MCB`, and `SHOW_*` / `ENABLE_KEYBOARD_TRIGGER`.
+- **`panel_inspection/live_detection.py`**: `MODEL_PATH`, `YAML_PATH`, `CAMERA_SOURCE`, `CAMERA_WIDTH`, `CAMERA_HEIGHT`, `CAMERA_FPS`, `CONF`, `NUM_THREADS`.
+- **`shared/rs485.py`**: Default serial settings (`9600` baud, `EVEN` parity, `8E1`, `timeout=1.0`, `byteorder=3` CDAB word-swap) and MFM registers (`142` = V R phase, `150` = Current R phase on `slave_id=6`).
+
+---
+
+## PLC Register Map & Flags (`PLC_SLAVE_ID = 3`)
+
+### `meter_testing/voltage_testing.py`
+| Register | Type | Direction | Description |
+|---|---|---|---|
+| `0` | 16-bit int | PLC → Pi | `PLC_START_REG`: `1` = START, `0` = STOP |
+| `100` (`100..101`) | Float32 | Pi → PLC | `PLC_REG_MFM_VOLTAGE` (MFM voltage, V) |
+| `102` (`102..103`) | Float32 | Pi → PLC | `PLC_REG_MPR_VOLTAGE` (CV voltage, V) |
+| `104` (`104..105`) | Float32 | Pi → PLC | `PLC_REG_VOLTAGE_RESULT` (`1.0` = FAIL, `2.0` = PASS) |
+| `106` (`106..107`) | Float32 | Pi → PLC | `PLC_REG_MFM_CURRENT` (MFM current, A) |
+| `108` (`108..109`) | Float32 | Pi → PLC | `PLC_REG_MPR_CURRENT` (CV current, A) |
+| `110` (`110..111`) | Float32 | Pi → PLC | `PLC_REG_CURRENT_RESULT` (`1.0` = FAIL, `2.0` = PASS) |
+
+### `panel_inspection/main.py`
+| Register | Type | Direction | Description |
+|---|---|---|---|
+| `1` | 16-bit int | PLC → Pi | `PLC_TRIGGER_REG`: toggle `0 ↔ 1` triggers one inspection |
+| `112` (`112..113`) | Float32 | Pi → PLC | `PLC_REG_SCREW_RESULT` |
+| `114` (`114..115`) | Float32 | Pi → PLC | `PLC_REG_PUSHBUTTON_RESULT` |
+| `116` (`116..117`) | Float32 | Pi → PLC | `PLC_REG_STICKER_RESULT` |
+| `118` (`118..119`) | Float32 | Pi → PLC | `PLC_REG_MCB_RESULT` |
+| `120` | 16-bit int | Pi → PLC | `PLC_REG_INSPECTION_STATUS`: `0`=IDLE, `1`=BUSY, `2`=DONE, `3`=ERROR |
+
+**Result Flags (Float32):** `FLAG_PENDING = 0.0`, `FLAG_FAIL = 1.0`, `FLAG_PASS = 2.0`, `FLAG_REVIEW = 3.0`.
