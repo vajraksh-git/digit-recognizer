@@ -25,7 +25,7 @@ from shared.rs485 import ModbusMeter
 VIDEO_SOURCE = "/dev/video0"
 WINDOWS_VIDEO_SOURCE = 0
 
-MODBUS_PORT = "/dev/ttyACM0"
+MODBUS_PORT = "/dev/ttyUSB0"
 WINDOWS_MODBUS_PORT = "COM3"
 
 # Serial settings matching shared/rs485.py / meter_testing
@@ -65,10 +65,10 @@ MODBUS_POLL_INTERVAL = 0.1
 # ================================================================
 # RESULT FLAGS (32-bit floats)
 # ================================================================
-FLAG_PENDING = 0.0
-FLAG_FAIL = 1.0
-FLAG_PASS = 2.0
-FLAG_REVIEW = 3.0
+FLAG_PENDING = 0
+FLAG_FAIL = 1
+FLAG_PASS = 2
+FLAG_REVIEW = 3
 
 # ================================================================
 # INSPECTION STATUS (16-bit integers)
@@ -353,7 +353,7 @@ class PLCInspectionController:
             (PLC_REG_MCB_RESULT, FLAG_PENDING),
         ]
         for reg_addr, val in pending_writes:
-            if not self.modbus.send_float(
+            if not self.modbus.send_register(
                 register_address=reg_addr, value=val, slave_id=self.plc_slave_id
             ):
                 return False
@@ -414,7 +414,7 @@ class PLCInspectionController:
 
         all_sent = True
         for reg_addr, flag_val in result_writes:
-            ok = self.modbus.send_float(
+            ok = self.modbus.send_register(
                 register_address=reg_addr,
                 value=flag_val,
                 slave_id=self.plc_slave_id,
@@ -497,11 +497,17 @@ def main():
         action="store_true",
         help="Skip OpenCV GUI windows",
     )
+    parser.add_argument(
+        "--manual",
+        action="store_true",
+        help="Run manual webcam inspection without Modbus/PLC (press SPACE to inspect, Q to quit)",
+    )
     args = parser.parse_args()
 
     resolved_model_path = _SCRIPT_DIR / MODEL_PATH
     config = build_inspection_config()
-
+    conf_threshold = CONFIDENCE_THRESHOLD
+    
     detector = InspectionDetector(
         model_path=resolved_model_path,
         num_threads=NUM_THREADS,
@@ -530,19 +536,22 @@ def main():
 
     cam_source, serial_port = resolve_platform_ports(args.source, args.modbus_port)
 
-    modbus = ModbusMeter(
-        port=serial_port,
-        slave_id=PLC_SLAVE_ID,
-        baudrate=MODBUS_BAUDRATE,
-        parity=MODBUS_PARITY,
-        bytesize=MODBUS_BYTESIZE,
-        stopbits=MODBUS_STOPBITS,
-        timeout=MODBUS_TIMEOUT,
-        byteorder=MODBUS_BYTEORDER,
-    )
-    if not modbus.connected:
-        print("[FATAL] Could not connect to RS485 Modbus port. Exiting.")
-        return
+    modbus = None
+    controller = None
+    if not args.manual:
+        modbus = ModbusMeter(
+            port=serial_port,
+            slave_id=PLC_SLAVE_ID,
+            baudrate=MODBUS_BAUDRATE,
+            parity=MODBUS_PARITY,
+            bytesize=MODBUS_BYTESIZE,
+            stopbits=MODBUS_STOPBITS,
+            timeout=MODBUS_TIMEOUT,
+            byteorder=MODBUS_BYTEORDER,
+        )
+        if not modbus.connected:
+            print("[FATAL] Could not connect to RS485 Modbus port. Exiting.")
+            return
 
     camera = InspectionCamera(
         source=cam_source,
@@ -551,21 +560,23 @@ def main():
         fps=CAMERA_FPS,
     )
 
-    controller = PLCInspectionController(
-        modbus=modbus,
-        detector=detector,
-        ocr_engine=ocr_engine,
-        config=config,
-        conf_threshold=CONFIDENCE_THRESHOLD,
-        plc_slave_id=PLC_SLAVE_ID,
-        trigger_reg=PLC_TRIGGER_REG,
-    )
-    controller.initialize_baseline()
-
-    print(
-        f"[READY] Waiting for PLC trigger toggle on slave={PLC_SLAVE_ID}, reg={PLC_TRIGGER_REG} "
-        f"(poll={MODBUS_POLL_INTERVAL}s). Press Q in preview or Ctrl+C to quit."
-    )
+    if not args.manual:
+        controller = PLCInspectionController(
+            modbus=modbus,
+            detector=detector,
+            ocr_engine=ocr_engine,
+            config=config,
+            conf_threshold=conf_threshold,
+            plc_slave_id=PLC_SLAVE_ID,
+            trigger_reg=PLC_TRIGGER_REG,
+        )
+        controller.initialize_baseline()
+        print(
+            f"[READY] Waiting for PLC trigger toggle on slave={PLC_SLAVE_ID}, reg={PLC_TRIGGER_REG} "
+            f"(poll={MODBUS_POLL_INTERVAL}s). Press Q in preview or Ctrl+C to quit."
+        )
+    else:
+        print("[READY] Manual mode active (Modbus disabled). Press SPACE to inspect, +/- for conf, Q to quit.")
 
     last_poll_time = 0.0
 
@@ -573,6 +584,16 @@ def main():
         # Flush one buffered frame if possible, then capture current frame
         camera.read()
         return camera.read()
+
+    def present_result(result, inspected_frame, transmitted=None):
+        if result is None:
+            return
+        print_inspection_report(result, transmitted_regs=transmitted)
+        if SHOW_INSPECTION_RESULT and not args.no_gui:
+            annotated = draw_inspection_overlay(inspected_frame, result)
+            cv2.imshow("Meter Inspection - Result", annotated)
+        if SHOW_OCR_CROPS and not args.no_gui:
+            show_debug_crops(result)
 
     try:
         while True:
@@ -583,12 +604,15 @@ def main():
 
             if SHOW_CAMERA_PREVIEW and not args.no_gui:
                 preview = frame.copy()
-                hint = (
-                    f"PLC Trigger Reg {PLC_TRIGGER_REG}={controller.last_trigger} | "
-                    f"Conf: {controller.conf_threshold:.2f} | +/-: Conf | Q: Quit"
-                )
-                if ENABLE_KEYBOARD_TRIGGER:
-                    hint = "SPACE: Manual Inspect | " + hint
+                if args.manual:
+                    hint = f"MANUAL MODE | Conf: {conf_threshold:.2f} | SPACE: Inspect | +/-: Conf | Q: Quit"
+                else:
+                    hint = (
+                        f"PLC Trigger Reg {PLC_TRIGGER_REG}={controller.last_trigger} | "
+                        f"Conf: {conf_threshold:.2f} | +/-: Conf | Q: Quit"
+                    )
+                    if ENABLE_KEYBOARD_TRIGGER:
+                        hint = "SPACE: Manual Inspect | " + hint
                 cv2.putText(
                     preview,
                     hint,
@@ -600,39 +624,46 @@ def main():
                 )
                 cv2.imshow("Meter Inspection - Live Preview", preview)
 
-            now = time.monotonic()
-            if now - last_poll_time >= MODBUS_POLL_INTERVAL:
-                last_poll_time = now
-                outcome = controller.poll_once(capture_fresh_frame)
-                if outcome is not None:
-                    result, inspected_frame, transmitted = outcome
-                    if result is not None:
-                        print_inspection_report(result, transmitted_regs=transmitted)
-                        if SHOW_INSPECTION_RESULT and not args.no_gui:
-                            annotated = draw_inspection_overlay(inspected_frame, result)
-                            cv2.imshow("Meter Inspection - Result", annotated)
-                        if SHOW_OCR_CROPS and not args.no_gui:
-                            show_debug_crops(result)
+            if not args.manual:
+                now = time.monotonic()
+                if now - last_poll_time >= MODBUS_POLL_INTERVAL:
+                    last_poll_time = now
+                    outcome = controller.poll_once(capture_fresh_frame)
+                    if outcome is not None:
+                        result, inspected_frame, transmitted = outcome
+                        present_result(result, inspected_frame, transmitted)
 
             if not args.no_gui:
                 key = cv2.waitKey(1) & 0xFF
-                if ENABLE_KEYBOARD_TRIGGER and key == ord(" "):
-                    result, inspected_frame, transmitted = controller.execute_inspection(
-                        capture_fresh_frame
-                    )
-                    if result is not None:
-                        print_inspection_report(result, transmitted_regs=transmitted)
-                        if SHOW_INSPECTION_RESULT:
-                            annotated = draw_inspection_overlay(inspected_frame, result)
-                            cv2.imshow("Meter Inspection - Result", annotated)
-                        if SHOW_OCR_CROPS:
-                            show_debug_crops(result)
+                if key == ord(" ") and (args.manual or ENABLE_KEYBOARD_TRIGGER):
+                    if args.manual:
+                        fresh = capture_fresh_frame()
+                        if fresh is None:
+                            print("[ERROR] Failed to capture fresh camera frame.")
+                        else:
+                            res = inspect_panel(
+                                fresh,
+                                detector,
+                                ocr_engine,
+                                conf_threshold=conf_threshold,
+                                config=config,
+                            )
+                            present_result(res, fresh)
+                    else:
+                        result, inspected_frame, transmitted = controller.execute_inspection(
+                            capture_fresh_frame
+                        )
+                        present_result(result, inspected_frame, transmitted)
                 elif key in (ord("+"), ord("=")):
-                    controller.conf_threshold = min(0.95, round(controller.conf_threshold + 0.05, 2))
-                    print(f"[UI] Confidence threshold -> {controller.conf_threshold:.2f}")
+                    conf_threshold = min(0.95, round(conf_threshold + 0.05, 2))
+                    if controller is not None:
+                        controller.conf_threshold = conf_threshold
+                    print(f"[UI] Confidence threshold -> {conf_threshold:.2f}")
                 elif key in (ord("-"), ord("_")):
-                    controller.conf_threshold = max(0.05, round(controller.conf_threshold - 0.05, 2))
-                    print(f"[UI] Confidence threshold -> {controller.conf_threshold:.2f}")
+                    conf_threshold = max(0.05, round(conf_threshold - 0.05, 2))
+                    if controller is not None:
+                        controller.conf_threshold = conf_threshold
+                    print(f"[UI] Confidence threshold -> {conf_threshold:.2f}")
                 elif key in (ord("q"), ord("Q"), 27):
                     break
             else:

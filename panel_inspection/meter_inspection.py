@@ -40,10 +40,6 @@ class InspectionConfig:
     screw_hole_min_winner_conf: float = 0.65
     screw_hole_conflict_margin: float = 0.25
 
-    # Expected screw regions in sticker-centered, sticker-scaled (right, down) panel coordinates
-    screw_top_right_bounds: Tuple[Tuple[float, float], Tuple[float, float]] = ((0.05, 1.55), (-2.10, -0.35))
-    screw_bottom_right_bounds: Tuple[Tuple[float, float], Tuple[float, float]] = ((0.05, 1.55), (0.25, 1.75))
-
     # Expected switch region in sticker-centered, sticker-scaled (right, down) panel coordinates
     switch_band_right: Tuple[float, float] = (-0.80, 1.00)
     switch_band_down: Tuple[float, float] = (0.15, 1.30)
@@ -223,28 +219,46 @@ def _to_panel_coords(box, panel_frame: dict) -> Tuple[float, float]:
     dx, dy = cx - ox, cy - oy
     urx, ury = panel_frame["u_right"]
     udx, udy = panel_frame["u_down"]
-    s = max(1.0, panel_frame["scale"])
+    s = max(1e-6, panel_frame["scale"])
     right = (dx * urx + dy * ury) / s
     down = (dx * udx + dy * udy) / s
     return (right, down)
 
 
-def _classify_screw_slot(coord: Tuple[float, float], config: InspectionConfig) -> str:
+def estimate_screw_frame(target_detections: List[dict]) -> Optional[dict]:
+    """Use the meter-to-MCB axis, independent of sticker presence and image scale."""
+    meters = [d for d in target_detections if d["class_name"] == "meter"]
+    mcbs = [d for d in target_detections if d["class_name"] == "mcb"]
+    if len(meters) != 1 or len(mcbs) != 1:
+        return None
+    mx, my = _box_center(meters[0]["box"])
+    bx, by = _box_center(mcbs[0]["box"])
+    distance = math.hypot(bx - mx, by - my)
+    if distance < 1e-6:
+        return None
+    right = _normalize(bx - mx, by - my)
+    down = _rotate_cw_90(*right)
+    # Use the observed meter height along the local down axis as a scale reference.
+    x1, y1, x2, y2 = meters[0]["box"]
+    meter_height = abs(down[0]) * (x2 - x1) + abs(down[1]) * (y2 - y1)
+    return {
+        "origin": (bx, by), "u_right": right, "u_down": down,
+        "scale": distance, "meter_height": meter_height / distance,
+    }
+
+
+def _classify_screw_slot(coord: Tuple[float, float]) -> str:
     r, d = coord
-    if _in_bounds(r, config.screw_top_right_bounds[0]) and _in_bounds(
-        d, config.screw_top_right_bounds[1]
-    ):
+    if r > 0 and d < 0:
         return "top_right"
-    if _in_bounds(r, config.screw_bottom_right_bounds[0]) and _in_bounds(
-        d, config.screw_bottom_right_bounds[1]
-    ):
+    if r > 0 and d > 0:
         return "bottom_right"
     return "out_of_zone"
 
 
 def resolve_screw_hole_conflicts(
     target_detections: List[dict],
-    panel_frame: dict,
+    panel_frame: Optional[dict],
     config: InspectionConfig,
 ) -> dict:
     """
@@ -286,8 +300,8 @@ def resolve_screw_hole_conflicts(
         h_det = target_detections[hi]
         s_conf = float(s_det["confidence"])
         h_conf = float(h_det["confidence"])
-        coord = _to_panel_coords(s_det["box"], panel_frame)
-        slot = _classify_screw_slot(coord, config)
+        coord = _to_panel_coords(s_det["box"], panel_frame) if panel_frame else (0.0, 0.0)
+        slot = _classify_screw_slot(coord) if panel_frame else "unknown"
 
         winner_conf = max(s_conf, h_conf)
         conf_margin = abs(s_conf - h_conf)
@@ -329,51 +343,36 @@ def resolve_screw_hole_conflicts(
     }
 
 
-def check_screw_positions(screw_dets: List[dict], panel_frame: dict, config: InspectionConfig) -> dict:
-    """Validates both screw positions against top-right and bottom-right panel corners."""
-    if not screw_dets:
-        return {
-            "passed": False,
-            "top_right_count": 0,
-            "bottom_right_count": 0,
-            "out_of_zone": [],
-            "coords": [],
-            "reason": "No confirmed screws detected to verify positions.",
-        }
+def check_screw_positions(screw_dets: List[dict], panel_frame: Optional[dict], config: InspectionConfig) -> dict:
+    """Check relative right-side placement and vertical separation without sticker zones."""
+    result = {"passed": False, "review": False, "top_right_count": 0,
+              "bottom_right_count": 0, "out_of_zone": [], "coords": [], "reason": None}
+    if panel_frame is None:
+        result.update(review=True, reason="Screw positions cannot be verified: meter/MCB reference unavailable.")
+        return result
 
     coords = [_to_panel_coords(s["box"], panel_frame) for s in screw_dets]
-    top_right_hits = []
-    bottom_right_hits = []
-    out_of_zone = []
-
+    result["coords"] = [(round(r, 2), round(d, 2)) for r, d in coords]
     for idx, coord in enumerate(coords):
-        slot = _classify_screw_slot(coord, config)
-        rounded = (round(coord[0], 2), round(coord[1], 2))
-        if slot == "top_right":
-            top_right_hits.append((idx, rounded))
-        elif slot == "bottom_right":
-            bottom_right_hits.append((idx, rounded))
+        slot = _classify_screw_slot(coord)
+        if slot == "out_of_zone":
+            result["out_of_zone"].append((idx, result["coords"][idx]))
         else:
-            out_of_zone.append((idx, rounded))
+            result[slot + "_count"] += 1
 
     reasons = []
-    if len(screw_dets) != 2:
-        reasons.append(f"Expected 2 verified screws, found {len(screw_dets)}.")
-    if out_of_zone:
-        reasons.append(f"Screw(s) outside expected corner zones: {out_of_zone}.")
-    if len(screw_dets) == 2 and (len(top_right_hits) != 1 or len(bottom_right_hits) != 1):
-        reasons.append(
-            f"Incorrect screw placement (top_right={len(top_right_hits)}, bottom_right={len(bottom_right_hits)})."
-        )
-
-    return {
-        "passed": len(reasons) == 0,
-        "top_right_count": len(top_right_hits),
-        "bottom_right_count": len(bottom_right_hits),
-        "out_of_zone": out_of_zone,
-        "coords": [(round(r, 2), round(d, 2)) for r, d in coords],
-        "reason": "; ".join(reasons) if reasons else None,
-    }
+    if len(screw_dets) != config.expected_counts["screw"]:
+        reasons.append(f"Expected {config.expected_counts['screw']} verified screws, found {len(screw_dets)}.")
+    if result["out_of_zone"]:
+        reasons.append("Screw(s) not on the right side of the meter/MCB reference.")
+    if len(screw_dets) == 2:
+        if result["top_right_count"] != 1 or result["bottom_right_count"] != 1:
+            reasons.append("Expected one upper-right and one lower-right screw.")
+        elif abs(coords[0][1] - coords[1][1]) < panel_frame["meter_height"]:
+            reasons.append("Screws are too close vertically relative to the detected meter height.")
+    result["passed"] = not reasons
+    result["reason"] = "; ".join(reasons) if reasons else None
+    return result
 
 
 def check_switch_orientation(
@@ -382,7 +381,7 @@ def check_switch_orientation(
     panel_frame: dict,
     config: InspectionConfig,
 ) -> dict:
-    """Validates GREEN on left and RED on right relative to sticker + panel geometry."""
+    """Validates one GREEN on the left and one RED on the right in panel coordinates."""
     reasons = []
     if len(green_dets) == 0:
         reasons.append("Missing green switch.")
@@ -397,25 +396,15 @@ def check_switch_orientation(
     green_coord = _to_panel_coords(green_dets[0]["box"], panel_frame) if green_dets else None
     red_coord = _to_panel_coords(red_dets[0]["box"], panel_frame) if red_dets else None
 
-    if green_coord is not None:
-        gr, gd = green_coord
-        if not (_in_bounds(gr, config.switch_band_right) and _in_bounds(gd, config.switch_band_down)):
-            reasons.append(f"Green switch outside expected switch zone ({gr:.2f}, {gd:.2f}).")
-
-    if red_coord is not None:
-        rr, rd = red_coord
-        if not (_in_bounds(rr, config.switch_band_right) and _in_bounds(rd, config.switch_band_down)):
-            reasons.append(f"Red switch outside expected switch zone ({rr:.2f}, {rd:.2f}).")
-
+    # Compare relative ordering only; absolute sticker-based zones are
+    # unreliable when the sticker is missing or panel dimensions vary.
     if len(green_dets) == 1 and len(red_dets) == 1:
         gr, _ = green_coord
         rr, _ = red_coord
-        if rr <= gr:
+        if rr < gr:
             reasons.append("Swapped switch orientation: RED is on the left and GREEN is on the right.")
-        elif (rr - gr) < config.min_switch_separation:
-            reasons.append(
-                f"Switches too close horizontally ({rr - gr:.2f} < {config.min_switch_separation:.2f})."
-            )
+        elif rr == gr:
+            reasons.append("Switch orientation ambiguous: both centers have the same horizontal position.")
 
     return {
         "passed": len(reasons) == 0,
@@ -450,7 +439,8 @@ def inspect_panel(
     panel_frame = estimate_panel_frame(raw_target_dets, isolation["anchor"], isolation["scale"])
 
     # Resolve cross-class screw/hole overlaps before counting components
-    conflict_res = resolve_screw_hole_conflicts(raw_target_dets, panel_frame, cfg)
+    screw_frame = estimate_screw_frame(raw_target_dets)
+    conflict_res = resolve_screw_hole_conflicts(raw_target_dets, screw_frame, cfg)
     target_dets = conflict_res["cleaned_detections"]
     ambiguous_screws = conflict_res["ambiguous_locations"]
 
@@ -519,15 +509,20 @@ def inspect_panel(
     sticker_dets = [d for d in target_dets if d["class_name"] == "sticker"]
     mcb_dets = [d for d in target_dets if d["class_name"] == "mcb"]
 
-    screw_check = check_screw_positions(screw_dets, panel_frame, cfg)
-    if not screw_check["passed"] and screw_check["reason"]:
+    screw_check = check_screw_positions(screw_dets, screw_frame, cfg)
+    if screw_check["review"]:
+        review_reasons.append(screw_check["reason"])
+    elif not screw_check["passed"] and screw_check["reason"]:
         if counts["screw"] == cfg.expected_counts["screw"]:
             failure_reasons.append(screw_check["reason"])
         elif ambiguous_screws and screw_check["out_of_zone"]:
             failure_reasons.append(screw_check["reason"])
 
     switch_check = check_switch_orientation(green_dets, red_dets, panel_frame, cfg)
-    if not switch_check["passed"]:
+    switch_ambiguous = (switch_check["reason"] or "").startswith("Switch orientation ambiguous:")
+    if switch_ambiguous:
+        review_reasons.append(switch_check["reason"])
+    elif not switch_check["passed"]:
         if counts["green_switch"] == 1 and counts["red_switch"] == 1:
             failure_reasons.append(switch_check["reason"])
         elif "Swapped" in (switch_check["reason"] or "") or "outside" in (switch_check["reason"] or ""):
@@ -608,11 +603,12 @@ def inspect_panel(
         counts["screw"] + len(ambiguous_screws) < cfg.expected_counts["screw"]
         or counts["screw"] > cfg.expected_counts["screw"]
         or counts["hole"] > cfg.expected_counts["hole"]
-        or (counts["screw"] == cfg.expected_counts["screw"] and not screw_check["passed"])
+        or (counts["screw"] == cfg.expected_counts["screw"] and not screw_check["passed"] and not screw_check["review"])
         or bool(ambiguous_screws and screw_check["out_of_zone"])
     )
     screw_review = (
-        not isolation["isolated"]
+        screw_check["review"]
+        or not isolation["isolated"]
         or len(ambiguous_screws) > 0
         or "screw" in low_conf_by_cls
         or "hole" in low_conf_by_cls
@@ -623,10 +619,11 @@ def inspect_panel(
     pb_failed = (
         counts["green_switch"] != cfg.expected_counts["green_switch"]
         or counts["red_switch"] != cfg.expected_counts["red_switch"]
-        or not switch_check["passed"]
+        or (not switch_check["passed"] and not switch_ambiguous)
     )
     pb_review = (
-        not isolation["isolated"]
+        switch_ambiguous
+        or not isolation["isolated"]
         or "green_switch" in low_conf_by_cls
         or "red_switch" in low_conf_by_cls
     )

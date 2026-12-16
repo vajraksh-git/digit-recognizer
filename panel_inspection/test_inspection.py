@@ -626,6 +626,37 @@ class TestPLCIntegration(unittest.TestCase):
         ctrl_fail.poll_once(lambda: self.blank_frame)
         self.assertEqual(modbus_fail.registers[(3, 120)], self.pi_main.STATUS_ERROR)
 
+    def test_manual_mode_skips_modbus_and_inspects_on_space(self):
+        from unittest import mock
+
+        frames = [self.blank_frame.copy(), self.blank_frame.copy(), self.blank_frame.copy(), self.blank_frame.copy()]
+
+        class StubCam:
+            def __init__(self, **kwargs):
+                self.released = False
+
+            def read(self):
+                return frames.pop(0) if frames else self.blank_frame_fallback()
+
+            def blank_frame_fallback(self):
+                return np.zeros((720, 1280, 3), dtype=np.uint8)
+
+            def release(self):
+                self.released = True
+
+        # WaitKey sequence: first frame -> SPACE (32), second frame -> 'q' (113)
+        with (
+            mock.patch.object(self.pi_main, "ModbusMeter", side_effect=AssertionError("Modbus must not initialize in --manual mode")),
+            mock.patch.object(self.pi_main, "InspectionCamera", StubCam),
+            mock.patch.object(self.pi_main, "InspectionDetector", return_value=FakeDetector(_valid_upright_detections())),
+            mock.patch.object(self.pi_main, "OCREngine", return_value=FakeOCR(_ok_sticker(2.0, 1.5), _ok_mcb("C25"))),
+            mock.patch.object(self.pi_main.cv2, "imshow"),
+            mock.patch.object(self.pi_main.cv2, "destroyAllWindows"),
+            mock.patch.object(self.pi_main.cv2, "waitKey", side_effect=[ord(" "), ord("q")]),
+            mock.patch.object(sys, "argv", ["main.py", "--manual"]),
+        ):
+            self.pi_main.main()
+
     def test_shared_rs485_byteorder_matches_meter_testing(self):
         from shared.rs485 import ModbusMeter
         import serial

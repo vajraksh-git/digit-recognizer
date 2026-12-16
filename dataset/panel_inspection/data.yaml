@@ -1,6 +1,0 @@
-train: ../train/images
-val: ../valid/images
-test: ../test/images
-
-nc: 7
-names: ['green_switch', 'hole', 'mcb', 'meter', 'red_switch', 'screw', 'sticker']

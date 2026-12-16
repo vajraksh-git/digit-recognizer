@@ -76,6 +76,12 @@ Activate `.venv` (optional when using `uv run`):
   uv run panel_inspection/main.py --source /dev/video2 --modbus-port /dev/ttyACM0
   uv run panel_inspection/main.py --image dataset/panel_inspection/test/images/<file>.jpg
   ```
+- **Panel inspection manual mode (webcam + SPACEbar, no PLC/Modbus):**
+  ```bash
+  uv run panel_inspection/main.py --manual
+  # Raspberry Pi camera override:
+  uv run panel_inspection/main.py --manual --source /dev/video2
+  ```
 
 ### Standalone Debugging & Tools
 - **7-segment camera & mask debugger:** `uv run meter_testing/camera_loop.py`
